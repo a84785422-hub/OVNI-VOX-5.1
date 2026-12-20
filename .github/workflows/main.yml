@@ -1,0 +1,81 @@
+name: Build OVNI VOX (Windows VST3)
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Moteur d'inference des voix studio (ONNX Runtime, MIT) - version figee
+  ORT_VERSION: 1.22.0
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v5
+
+      # Trouve automatiquement le dossier qui contient CMakeLists.txt
+      # (racine du depot ou sous-dossier OVNI_VOX/ si le zip a ete envoye tel quel)
+      - name: Localiser le projet
+        run: |
+          $f = Get-ChildItem -Recurse -Filter CMakeLists.txt -Depth 2 |
+               Sort-Object { $_.FullName.Length } | Select-Object -First 1
+          if (-not $f) { Write-Error "CMakeLists.txt introuvable dans le depot"; exit 1 }
+          "PROJ=$($f.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Projet trouve : $($f.DirectoryName)"
+
+      # ---- Moteur de voix (onnxruntime.dll officiel Microsoft) ----
+      - name: Telecharger ONNX Runtime
+        run: |
+          $u = "https://github.com/microsoft/onnxruntime/releases/download/v$env:ORT_VERSION/onnxruntime-win-x64-$env:ORT_VERSION.zip"
+          Invoke-WebRequest -Uri $u -OutFile "$env:RUNNER_TEMP\ort.zip"
+          Expand-Archive "$env:RUNNER_TEMP\ort.zip" -DestinationPath "$env:RUNNER_TEMP\ort" -Force
+          $lib = Get-ChildItem -Recurse "$env:RUNNER_TEMP\ort" -Filter onnxruntime.dll | Select-Object -First 1
+          if (-not $lib) { Write-Error "onnxruntime.dll manquant"; exit 1 }
+          "ORTLIB=$($lib.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Get-ChildItem $lib.DirectoryName | Format-Table Name, Length
+
+      # ---- Plugin ----
+      # Pas de -G force : CMake choisit la version de Visual Studio installee sur le runner
+      - name: Configure
+        run: cmake -S "$env:PROJ" -B build -A x64
+
+      - name: Build VST3 + Standalone
+        run: cmake --build build --config Release --target OVNI_VOX_VST3 OVNI_VOX_Standalone --parallel
+
+      - name: Package
+        run: |
+          # dossier "engine" : onnxruntime + licence (les voix studio sont telechargees au 1er usage)
+          $pk = "$env:RUNNER_TEMP\engine-pkg"
+          New-Item -ItemType Directory -Force -Path $pk | Out-Null
+          # copie renommee : aucun conflit avec un onnxruntime.dll deja charge par le DAW (stems, IA...)
+          Copy-Item "$env:ORTLIB\onnxruntime.dll" "$pk\ovnivox_onnxruntime.dll"
+          if (Test-Path "$env:ORTLIB\onnxruntime_providers_shared.dll") { Copy-Item "$env:ORTLIB\onnxruntime_providers_shared.dll" $pk }
+          Copy-Item "$env:PROJ\Source\ThirdParty\onnxruntime\LICENSE" "$pk\ONNXRUNTIME_LICENSE.txt"
+          # runtime Visual C++ (evite l'erreur "VCRUNTIME140.dll introuvable")
+          foreach ($n in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll') {
+            if (Test-Path "C:\Windows\System32\$n") { Copy-Item "C:\Windows\System32\$n" $pk }
+          }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $vst = "dist/OVNI VOX.vst3"
+          Copy-Item -Recurse "build/OVNI_VOX_artefacts/Release/VST3/OVNI VOX.vst3" $vst
+          New-Item -ItemType Directory -Force -Path "$vst/Contents/Resources" | Out-Null
+          Copy-Item -Recurse $pk "$vst/Contents/Resources/engine"
+
+          New-Item -ItemType Directory -Force -Path "dist/Standalone" | Out-Null
+          Copy-Item "build/OVNI_VOX_artefacts/Release/Standalone/OVNI VOX.exe" "dist/Standalone/OVNI VOX.exe"
+          Copy-Item -Recurse $pk "dist/Standalone/engine"
+
+          Copy-Item "$env:PROJ/README.md" dist/LISEZMOI.md
+          Get-ChildItem -Recurse dist | Measure-Object -Property Length -Sum |
+            ForEach-Object { Write-Host ("Taille totale : {0:N1} Mo" -f ($_.Sum / 1MB)) }
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: OVNI_VOX_Windows_x64
+          path: dist
